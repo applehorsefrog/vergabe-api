@@ -25,7 +25,7 @@ type Bindings = {
   PUBLIC_URL: string;
 };
 
-const VERSION = "0.4.3";
+const VERSION = "0.4.4";
 const PROVIDER = {
   name: "Dr. Josua Decker",
   brand: "Viono Insights",
@@ -47,6 +47,24 @@ function metricPath(p: string): string {
   if (p.startsWith("/.well-known/")) return p;
   return p.split("/").slice(0, 3).join("/") || "/";
 }
+
+// Settled x402 payments (since 0.4.4): time, path, network and transaction hash, nothing else. The payer can be
+// looked up on the public chain via the hash; no wallet addresses, IPs, user agents or query strings are stored.
+type Settlement = { success?: boolean; transaction?: string; network?: string };
+function settlementOf(header: string | null): Settlement | null {
+  if (!header) return null;
+  try {
+    const s = JSON.parse(atob(header)) as Settlement;
+    return s.success === true && typeof s.transaction === "string" && /^0x[0-9a-f]{64}$/i.test(s.transaction) ? s : null;
+  } catch {
+    return null;
+  }
+}
+async function logPayment(db: D1Database, day: string, path: string, s: Settlement): Promise<void> {
+  await db.prepare("CREATE TABLE IF NOT EXISTS payments (tx TEXT PRIMARY KEY, ts TEXT NOT NULL, day TEXT NOT NULL, path TEXT NOT NULL, network TEXT)").run();
+  await db.prepare("INSERT OR IGNORE INTO payments (tx, ts, day, path, network) VALUES (?, ?, ?, ?, ?)")
+    .bind(s.transaction, new Date().toISOString(), day, path, s.network ?? null).run();
+}
 app.use("*", async (c, next) => {
   await next();
   c.header("X-Data-Source", SOURCE_ASCII);
@@ -56,11 +74,15 @@ app.use("*", async (c, next) => {
   c.header("Access-Control-Expose-Headers", "*");
   try {
     const day = new Date().toISOString().slice(0, 10);
-    const path = metricPath(new URL(c.req.url).pathname);
+    // GET and POST stay untagged so the series continue; rarer methods (HEAD, OPTIONS, DELETE) are tagged since 0.4.4.
+    const m = c.req.method;
+    const path = metricPath(new URL(c.req.url).pathname) + (m === "GET" || m === "POST" ? "" : ` ${m}`);
     c.executionCtx.waitUntil(
       c.env.DB.prepare("INSERT INTO hits (day, path, status, n) VALUES (?, ?, ?, 1) ON CONFLICT(day, path, status) DO UPDATE SET n = n + 1")
         .bind(day, path, c.res.status).run().catch(() => undefined),
     );
+    const settled = c.res.status < 400 ? settlementOf(c.res.headers.get("PAYMENT-RESPONSE")) : null;
+    if (settled) c.executionCtx.waitUntil(logPayment(c.env.DB, day, path, settled).catch(() => undefined));
   } catch { /* metrics must never break a response */ }
 });
 
@@ -134,6 +156,14 @@ function paymentFor(env: Bindings): MiddlewareHandler {
   paidKey = key;
   return paid;
 }
+// Hono answers HEAD with the GET handler, but the x402 routes above match GET only, so a HEAD request used to
+// get a free 200 (empty body, full query). Since 0.4.4 it gets 402; the payment requirements come with GET.
+const headGuard: MiddlewareHandler = async (c, next) => {
+  if (c.req.method === "HEAD") return c.body(null, 402);
+  await next();
+};
+app.use("/v1/notices", headGuard);
+app.use("/v1/notice/*", headGuard);
 app.use("/v1/notices", (c, next) => paymentFor(c.env)(c, next));
 app.use("/v1/notice/*", (c, next) => paymentFor(c.env)(c, next));
 
@@ -272,11 +302,11 @@ Verantwortlicher: ${PROVIDER.name}, ${PROVIDER.brand}, ${PROVIDER.email}. Anschr
 
 1. Welche Daten verarbeitet werden
 - Technische Zugriffsdaten: IP-Adresse, Zeitpunkt, angefragte URL, User-Agent, Antwortstatus. Sie fallen beim Aufruf jeder HTTP-Schnittstelle an und werden von unserem Hosting-Dienstleister Cloudflare (Cloudflare, Inc., USA; EU-Standardvertragsklauseln und EU-US Data Privacy Framework) in Protokollen verarbeitet. Aufbewahrung in der Beobachtbarkeits-Funktion des Workers: bis zu 7 Tage.
-- Zahlungsdaten bei kostenpflichtigen Endpunkten (x402): Ihre Wallet-Adresse, der signierte Zahlungsauftrag und der Transaktions-Hash. Diese Daten sind Bestandteil einer öffentlichen Blockchain (Base) und werden vom Zahlungs-Facilitator (PayAI, facilitator.payai.network) zur Prüfung und Abwicklung verarbeitet. Wir speichern keine Wallet-Adressen über die Protokolle hinaus.
+- Zahlungsdaten bei kostenpflichtigen Endpunkten (x402): Ihre Wallet-Adresse, der signierte Zahlungsauftrag und der Transaktions-Hash. Diese Daten sind Bestandteil einer öffentlichen Blockchain (Base) und werden vom Zahlungs-Facilitator (PayAI, facilitator.payai.network) zur Prüfung und Abwicklung verarbeitet. Für jeden bezahlten Aufruf speichern wir Zeitpunkt, Endpunkt und Transaktions-Hash (Buchführung, Auswertung der Nutzung); Wallet-Adressen speichern wir nicht gesondert, über den Hash sind sie auf der Blockchain ohnehin öffentlich einsehbar.
 - Keine Cookies, keine Konten, keine Registrierung, kein Tracking.
 
 2. Zwecke und Rechtsgrundlagen
-Bereitstellung und Sicherheit des Dienstes sowie Missbrauchsabwehr (Art. 6 Abs. 1 lit. f DSGVO); Abwicklung der Bezahlung pro Aufruf (Art. 6 Abs. 1 lit. b DSGVO).
+Bereitstellung und Sicherheit des Dienstes sowie Missbrauchsabwehr (Art. 6 Abs. 1 lit. f DSGVO); Abwicklung der Bezahlung pro Aufruf (Art. 6 Abs. 1 lit. b DSGVO); Aufzeichnung bezahlter Aufrufe für die Buchführung (Art. 6 Abs. 1 lit. c DSGVO) und die statistische Auswertung der Nutzung (Art. 6 Abs. 1 lit. f DSGVO).
 
 3. Inhalte der API
 Die ausgelieferten Daten stammen aus dem Datenservice Öffentlicher Einkauf (CC0). Personenbezogene Kontaktdaten (Ansprechpartner, E-Mail-Adressen, Telefonnummern) werden beim Import entfernt; es werden nur Organisationsdaten ausgeliefert. Sollten dennoch personenbezogene Daten enthalten sein, bitten wir um Hinweis an ${PROVIDER.email}; sie werden entfernt.
@@ -284,7 +314,7 @@ Die ausgelieferten Daten stammen aus dem Datenservice Öffentlicher Einkauf (CC0
 4. Ihre Rechte
 Auskunft, Berichtigung, Löschung, Einschränkung, Widerspruch und Datenübertragbarkeit (Art. 15 bis 21 DSGVO) sowie Beschwerde bei einer Datenschutz-Aufsichtsbehörde, in Bayern das Bayerische Landesamt für Datenschutzaufsicht (BayLDA). Hinweis: Daten auf einer öffentlichen Blockchain können technisch nicht gelöscht werden.
 
-Stand: 14.09.2026
+Stand: 08.11.2026
 `;
 
 app.get("/impressum", (c) => {
@@ -473,8 +503,17 @@ app.get("/v1/traffic", async (c) => {
   const days = Math.min(Math.max(parseInt(c.req.query("days") || "30", 10) || 30, 1), 365);
   const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
   const { results } = await c.env.DB.prepare("SELECT day, path, status, n FROM hits WHERE day >= ? ORDER BY day DESC, n DESC").bind(since).all();
+  let payments: Record<string, unknown>[] = [];
+  try {
+    payments = (await c.env.DB.prepare("SELECT ts, path, network, tx FROM payments WHERE day >= ? ORDER BY ts DESC").bind(since).all()).results;
+  } catch { /* the table is created with the first settled payment */ }
   c.header("Cache-Control", "public, max-age=600");
-  return c.json({ since, note: "anonymous counters per day, path and status; no IPs or user agents stored", rows: results });
+  return c.json({
+    since,
+    note: "anonymous counters per day, path and status; no IPs or user agents stored. Since 0.4.4 methods other than GET/POST are tagged in path, and payments lists settled x402 payments (time, path, transaction hash).",
+    rows: results,
+    payments,
+  });
 });
 
 app.get("/v1/sample", async (c) => {
